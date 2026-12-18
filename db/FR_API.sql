@@ -65,6 +65,7 @@ create or replace package body fr_api as
                      o_person_id out number, o_name out nvarchar2, o_details out nvarchar2, o_distance out number) is
     best_person number;
     cam varchar2(50) := nvl(substr(p_camera, 1, 50), '-');
+    every number := setting('SEEN_EVERY', 60);
     n number;
   begin
     if p_embedding is null or vector_dimension_count(p_embedding) <> 128 then
@@ -88,7 +89,7 @@ create or replace package body fr_api as
     -- noted: once per SEEN_EVERY seconds for the same person (or the unknown) at the same camera
     select count(*) into n from fr_seen
      where decode(person_id, o_person_id, 1, 0) = 1 and camera = cam
-       and at > systimestamp - numtodsinterval(setting('SEEN_EVERY', 60), 'SECOND');
+       and at > systimestamp - numtodsinterval(every, 'SECOND');
     if n = 0 then
       insert into fr_seen (person_id, distance, camera) values (o_person_id, round(o_distance, 4), cam);
     end if;
@@ -105,8 +106,9 @@ create or replace package body fr_api as
   end;
 
   procedure purge is
+    days number := setting('SEEN_DAYS', 30);
   begin
-    delete from fr_seen where at < systimestamp - numtodsinterval(setting('SEEN_DAYS', 30), 'DAY');
+    delete from fr_seen where at < systimestamp - numtodsinterval(days, 'DAY');
     commit;
   end;
 
