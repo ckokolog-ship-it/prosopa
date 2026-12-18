@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   tests:
@@ -30,9 +35,8 @@ jobs:
       - name: Oracle 23ai (gvenzl/oracle-free)
         run: |
           docker run -d --name ora -p 1521:1521 -e ORACLE_PASSWORD="$ORA_PW" gvenzl/oracle-free:slim-faststart
-          for i in $(seq 1 90); do
-            s=$(docker inspect -f '{{.State.Health.Status}}' ora)
-            [ "$s" = healthy ] && exit 0
+          for i in $(seq 90); do
+            docker exec ora healthcheck.sh >/dev/null 2>&1 && exit 0
             sleep 5
           done
           docker logs ora | tail -50
@@ -44,11 +48,14 @@ jobs:
       - name: CREATE_USER and INSTALL
         run: |
           docker cp db ora:/tmp/frdb
-          sq() { docker exec -i -w /tmp/frdb -e NLS_LANG=AMERICAN_AMERICA.AL32UTF8 ora sqlplus -s -l "$@"; }
-          printf '%s\n%s\n' "$FR_PW" "$FR_CAM_PW" | sq "system/$ORA_PW@localhost:1521/FREEPDB1" @CREATE_USER.sql
-          sq "fr/$FR_PW@localhost:1521/FREEPDB1" @INSTALL.sql < /dev/null
-          echo "== a second time (must be safe)"
-          sq "fr/$FR_PW@localhost:1521/FREEPDB1" @INSTALL.sql < /dev/null
+          docker exec -u root ora chmod -R a+rX /tmp/frdb
+          sq() { docker exec -i -w /tmp/frdb -e NLS_LANG=GREEK_GREECE.AL32UTF8 ora sqlplus -s -L "$@"; }
+          printf '%s\n%s\n' "$FR_PW" "$FR_CAM_PW" | sq "system/$ORA_PW@localhost:1521/FREEPDB1" @CREATE_USER.sql | tee user.log
+          grep -q '== the users FR and FR_CAM: OK' user.log
+          for n in 1 2; do          # (the second time: must be safe too)
+            sq "fr/$FR_PW@localhost:1521/FREEPDB1" @INSTALL.sql < /dev/null | tee install.log
+            grep -q '== FR INSTALL OK' install.log
+          done
 
       - name: pytest
         env:
