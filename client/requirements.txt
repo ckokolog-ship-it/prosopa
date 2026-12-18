@@ -1,0 +1,4 @@
+opencv-python>=4.8
+numpy
+oracledb>=2.2
+pillow
