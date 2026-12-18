@@ -145,8 +145,8 @@ def test_forget_takes_faces_and_seen_with_it(owner, cam):
         c.callproc('fr.fr_api.forget', [pid])
     assert identify(cam, me)[0] != pid
     with owner.cursor() as c:
-        c.execute('select (select count(*) from fr_person where id = :1), (select count(*) from fr_face '
-                  'where person_id = :1), (select count(*) from fr_seen where person_id = :1) from dual', [pid])
+        c.execute('select (select count(*) from fr_person where id = :p), (select count(*) from fr_face '
+                  'where person_id = :p), (select count(*) from fr_seen where person_id = :p) from dual', p=pid)
         assert c.fetchone() == (0, 0, 0)
     with pytest.raises(oracledb.DatabaseError) as e, cam.cursor() as c:
         c.callproc('fr.fr_api.forget', [pid])
