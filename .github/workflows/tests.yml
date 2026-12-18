@@ -50,8 +50,11 @@ jobs:
           docker cp db ora:/tmp/frdb
           docker exec -u root ora chmod -R a+rX /tmp/frdb
           sq() { docker exec -i -w /tmp/frdb -e NLS_LANG=GREEK_GREECE.AL32UTF8 ora sqlplus -s -L "$@"; }
-          # (the script and its 2 answers from one stdin: as a person types them)
-          printf '@CREATE_USER.sql\n%s\n%s\n' "$FR_PW" "$FR_CAM_PW" | sq "system/$ORA_PW@localhost:1521/FREEPDB1" | tee user.log
+          # (accept ... hide from a pipe eats all of it at the first question: here the two passwords
+          #  with define, and a copy of CREATE_USER without its accept lines, in the container only)
+          docker exec ora sh -c "sed '/^accept /d' /tmp/frdb/CREATE_USER.sql > /tmp/frdb/ci_user.sql"
+          printf 'define fr_pw = "%s"\ndefine cam_pw = "%s"\n@ci_user.sql\n' "$FR_PW" "$FR_CAM_PW" \
+            | sq "system/$ORA_PW@localhost:1521/FREEPDB1" | tee user.log
           grep -q '== the users FR and FR_CAM: OK' user.log
           for n in 1 2; do          # (the second time: must be safe too)
             sq "fr/$FR_PW@localhost:1521/FREEPDB1" @INSTALL.sql < /dev/null | tee install.log
