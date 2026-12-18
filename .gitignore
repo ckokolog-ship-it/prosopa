@@ -5,3 +5,4 @@ __pycache__/
 client/models/
 # what a camera PC keeps locally: never in the repo
 *.env
+.venv/

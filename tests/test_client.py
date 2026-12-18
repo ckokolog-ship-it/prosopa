@@ -1,0 +1,106 @@
+"""The client without a camera and without Oracle: the models, the numbers of a face, the labels."""
+import os
+import sys
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'client'))
+import face      # noqa: E402
+import models    # noqa: E402
+import prosopa   # noqa: E402
+
+HAVE_MODELS = all(os.path.exists(models.path(n)) for n in models.MODELS)
+need_models = pytest.mark.skipif(not HAVE_MODELS, reason='no models (python client/models.py, or FR_MODELS)')
+
+
+@pytest.fixture(scope='module')
+def eng():
+    return face.Engine(models.path(models.DETECTOR), models.path(models.RECOGNIZER))
+
+
+def noise(seed, w=640, h=480):
+    return np.random.default_rng(seed).integers(0, 256, (h, w, 3), dtype=np.uint8)
+
+
+def fake_face(x=200, y=120, w=160, h=200):
+    """A row as YuNet gives it: box, eyes, nose, mouth corners, score."""
+    return np.array([x, y, w, h,
+                     x + .3 * w, y + .4 * h, x + .7 * w, y + .4 * h,
+                     x + .5 * w, y + .6 * h,
+                     x + .35 * w, y + .8 * h, x + .65 * w, y + .8 * h, .99], dtype=np.float32)
+
+
+@need_models
+def test_models_are_the_right_ones():
+    for name, (_, digest) in models.MODELS.items():
+        assert models.sha256(models.path(name)) == digest
+
+
+@need_models
+def test_no_faces_in_a_blank_or_noisy_picture(eng):
+    assert eng.faces(np.zeros((480, 640, 3), np.uint8)) == []
+    assert eng.faces(np.full((720, 1280, 3), 200, np.uint8)) == []   # (another size: setInputSize again)
+    assert eng.faces(noise(1)) == []
+
+
+@need_models
+def test_embedding_is_128_numbers_of_length_1(eng):
+    v = eng.embedding(noise(2), fake_face())
+    assert v.shape == (128,) and v.dtype == np.float32
+    assert abs(float(np.linalg.norm(v)) - 1) < 1e-4
+
+
+@need_models
+def test_same_picture_same_numbers_other_picture_far(eng):
+    a = eng.embedding(noise(3), fake_face())
+    b = eng.embedding(noise(3), fake_face())
+    c = eng.embedding(noise(4), fake_face())
+    assert 1 - float(a @ b) < 1e-4            # (cosine distance, as Oracle counts it)
+    assert 1 - float(a @ c) > 0.0001
+
+
+def test_draw_greek_label_changes_only_around_the_face():
+    frame = np.zeros((480, 640, 3), np.uint8)
+    out = face.draw(frame, [(fake_face(), 'Μαρία · λογιστήριο (lab)', face.GREEN)])
+    assert out.shape == frame.shape and out.dtype == np.uint8
+    assert out[:, :150].max() == 0            # (left of the face: untouched)
+    assert out[120:320, 200:360].max() > 0    # (the box)
+    assert frame.max() == 0                   # (a new frame: the old one as it was)
+
+
+def test_label_text_above_or_below_when_no_room():
+    frame = np.zeros((300, 300, 3), np.uint8)
+    out = face.draw(frame, [(fake_face(50, 0, 100, 100), 'Άγνωστος (0.81)', face.RED)])
+    assert out[100:140, 50:150].max() > 0     # (no room above: the text under the box)
+
+
+def test_banner():
+    out = face.banner(np.zeros((200, 400, 3), np.uint8), 'SPACE: λήψη 1/5')
+    assert out[:, 300:].max() == 0 and out[:40, :300].max() > 0     # (text on the left strip only)
+
+
+def test_same_face():
+    assert face.same_face(fake_face(200, 120), fake_face(230, 140))
+    assert not face.same_face(fake_face(200, 120), fake_face(400, 120))
+
+
+def test_label():
+    assert prosopa.label(None, None, None, 0.812) == ('Άγνωστος (0.81)', face.RED)
+    assert prosopa.label(None, None, None, None) == ('Άγνωστος', face.RED)
+    assert prosopa.label(7, 'Νίκος', None, 0.2) == ('Νίκος', face.GREEN)
+    text, _ = prosopa.label(7, 'Νίκος', 'x' * 100, 0.2)
+    assert text.startswith('Νίκος · x') and len(text) == 60
+
+
+def test_enroll_wants_consent_by():
+    with pytest.raises(SystemExit):
+        prosopa.main(['enroll', 'Νίκος'])     # (--consent-by missing: argparse says no)
+
+
+def test_enroll_without_consent_writes_nothing(monkeypatch):
+    monkeypatch.setattr('builtins.input', lambda _: 'ο')
+    monkeypatch.setattr(prosopa, 'connect', lambda a: pytest.fail('no Oracle without consent'))
+    monkeypatch.setattr(prosopa, 'open_camera', lambda n: pytest.fail('no camera without consent'))
+    with pytest.raises(SystemExit, match='συγκατάθεση'):
+        prosopa.main(['enroll', 'Νίκος', '--consent-by', 'γραμματεία (lab)'])

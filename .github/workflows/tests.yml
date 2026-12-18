@@ -1,0 +1,67 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Python packages
+        run: pip install opencv-python-headless numpy "oracledb>=2.2" pillow pytest
+
+      - name: Passwords (random, for this run only)
+        run: |
+          for v in ORA_PW FR_PW FR_CAM_PW; do
+            p="P$(openssl rand -hex 12)x"
+            echo "::add-mask::$p"
+            echo "$v=$p" >> "$GITHUB_ENV"
+          done
+
+      - name: Oracle 23ai (gvenzl/oracle-free)
+        run: |
+          docker run -d --name ora -p 1521:1521 -e ORACLE_PASSWORD="$ORA_PW" gvenzl/oracle-free:slim-faststart
+          for i in $(seq 90); do
+            docker exec ora healthcheck.sh >/dev/null 2>&1 && exit 0
+            sleep 5
+          done
+          docker logs ora | tail -50
+          exit 1
+
+      - name: The models (HuggingFace, checked by SHA256)
+        run: python client/models.py
+
+      - name: CREATE_USER and INSTALL
+        run: |
+          docker cp db ora:/tmp/frdb
+          docker exec -u root ora chmod -R a+rX /tmp/frdb
+          sq() { docker exec -i -w /tmp/frdb -e NLS_LANG=GREEK_GREECE.AL32UTF8 ora sqlplus -s -L "$@"; }
+          # (accept ... hide from a pipe eats all of it at the first question: here the two passwords
+          #  with define, and a copy of CREATE_USER without its accept lines, in the container only)
+          docker exec ora sh -c "sed '/^accept /d' /tmp/frdb/CREATE_USER.sql > /tmp/ci_user.sql"
+          printf 'define fr_pw = "%s"\ndefine cam_pw = "%s"\n@/tmp/ci_user.sql\n' "$FR_PW" "$FR_CAM_PW" \
+            | sq "system/$ORA_PW@localhost:1521/FREEPDB1" | tee user.log
+          grep -q '== the users FR and FR_CAM: OK' user.log
+          for n in 1 2; do          # (the second time: must be safe too)
+            sq "fr/$FR_PW@localhost:1521/FREEPDB1" @INSTALL.sql < /dev/null | tee install.log
+            grep -q '== FR INSTALL OK' install.log
+          done
+
+      - name: pytest
+        env:
+          FR_DSN: localhost:1521/FREEPDB1
+        run: python -m pytest -v -rs tests
