@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+# the models: downloaded by the client (client/models.py), never in the repo
+client/models/
+# what a camera PC keeps locally: never in the repo
+*.env
