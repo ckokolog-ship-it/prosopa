@@ -1,6 +1,7 @@
 """The client without a camera and without Oracle: the models, the numbers of a face, the labels."""
 import os
 import sys
+import time
 
 import numpy as np
 import pytest
@@ -112,11 +113,14 @@ class FakeCapture:
     pictures, stalls, opened = {}, {}, []
 
     def __init__(self, n, api):
-        self.api, self.released, self.reads = api, False, 0
+        self.api, self.released, self.reads, self.props = api, False, 0, {}
         self.opened.append(api)
 
     def isOpened(self):
         return self.api in self.pictures
+
+    def set(self, prop, value):
+        self.props[prop] = value
 
     def read(self):
         self.reads += 1
@@ -132,7 +136,8 @@ class FakeCapture:
 @pytest.fixture
 def fake_camera(monkeypatch):
     monkeypatch.setattr(prosopa.cv2, 'VideoCapture', FakeCapture)
-    monkeypatch.setattr(prosopa, 'backends', lambda: [('A', 1), ('B', 2), ('C', 3)])
+    monkeypatch.setattr(prosopa, 'backends', lambda only=None: [('A', 1, None), ('B', 2, 'MJPG'), ('C', 3, None)])
+    monkeypatch.setattr(prosopa.Camera, 'WAIT', 0.3)
     monkeypatch.setattr(prosopa.time, 'sleep', lambda s: None)
     FakeCapture.pictures.clear()
     FakeCapture.stalls.clear()
@@ -145,6 +150,7 @@ def test_camera_black_one_way_picture_the_other(fake_camera):
     fake_camera.update({1: np.zeros((480, 640, 3), np.uint8), 2: noise(5)})
     cam = prosopa.open_camera(0)
     assert cam.cap.api == 2 and not cam.cap.released
+    assert cam.cap.props[prosopa.cv2.CAP_PROP_FRAME_WIDTH] == 640     # (MJPG 640x480 asked for)
 
 
 def test_camera_only_black_says_why(fake_camera):
@@ -162,14 +168,14 @@ def test_dark_room_is_not_black():
 
 def test_camera_a_few_misses_are_waited_for(fake_camera):
     fake_camera.update({1: noise(6)})
-    FakeCapture.stalls[1] = 10              # (10 misses: less than the ~2" waited)
+    FakeCapture.stalls[1] = 3               # (3 misses: less than the WAIT)
     cam = prosopa.open_camera(0)
     assert cam.read() is not None and FakeCapture.opened == [1]
 
 
 def test_camera_that_stops_is_opened_again(fake_camera):
     fake_camera.update({1: noise(7), 2: noise(8)})
-    FakeCapture.stalls[1] = 10 ** 6         # (the first way stops for good after its first frame)
+    FakeCapture.stalls[1] = 10 ** 12         # (the first way stops for good after its first frame)
     cam = prosopa.open_camera(0)
     assert cam.read() is not None
     assert FakeCapture.opened == [1, 1, 2] and cam.cap.api == 2
@@ -177,8 +183,41 @@ def test_camera_that_stops_is_opened_again(fake_camera):
 
 def test_camera_that_stops_for_good_says_so(fake_camera):
     fake_camera.update({1: noise(9)})
-    FakeCapture.stalls[1] = 10 ** 6
+    FakeCapture.stalls[1] = 10 ** 12
     cam = prosopa.open_camera(0)
-    FakeCapture.stalls[1] = 10 ** 6
+    FakeCapture.stalls[1] = 10 ** 12
     with pytest.raises(SystemExit, match='σταμάτησε'):
         cam.read()
+
+
+def test_a_way_that_gives_no_frame_is_left_at_once(fake_camera):
+    fake_camera.update({1: noise(10), 2: noise(11)})
+    FakeCapture.stalls[1] = 10 ** 12
+    real = FakeCapture.read
+
+    def first_read_fails(self):            # (the first way: no frame at all, as MSMF did)
+        if self.api == 1:
+            return False, None
+        return real(self)
+    FakeCapture.read = first_read_fails
+    try:
+        t = time.monotonic()
+        cam = prosopa.open_camera(0)
+        assert cam.cap.api == 2 and time.monotonic() - t < 0.2
+    finally:
+        FakeCapture.read = real
+
+
+def test_windows_ways_start_with_dshow_mjpg(monkeypatch):
+    monkeypatch.setattr(prosopa.sys, 'platform', 'win32')
+    assert [w[0] for w in prosopa.backends()] == ['DSHOW-MJPG', 'DSHOW', 'MSMF']
+    assert prosopa.backends('msmf') == [('MSMF', prosopa.cv2.CAP_MSMF, None)]
+
+
+def test_camtest_says_which_way_works(fake_camera, monkeypatch, capsys):
+    import camtest
+    fake_camera.update({1: np.zeros((480, 640, 3), np.uint8), 2: noise(12)})
+    monkeypatch.setattr(camtest.time, 'monotonic', iter(range(0, 10 ** 6)).__next__)
+    camtest.main([])
+    out = capsys.readouterr().out
+    assert 'C           ... δεν ανοίγει' in out and 'Δουλεύει: B.' in out and '--way B' in out

@@ -16,15 +16,11 @@ import os
 import sys
 import time
 
-# (Windows, Media Foundation: without its "hardware transforms" a camera opens faster, and does not
-#  stop after some seconds with "can't grab frame. Error: -2147483638")
-os.environ.setdefault('OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS', '0')
+import cv2
+import oracledb
 
-import cv2        # noqa: E402
-import oracledb   # noqa: E402
-
-import face       # noqa: E402
-import models     # noqa: E402
+import face
+import models
 
 DSN = ('(DESCRIPTION=(FAILOVER=on)(LOAD_BALANCE=off)(CONNECT_TIMEOUT=5)(RETRY_COUNT=2)'
        '(ADDRESS_LIST='
@@ -77,12 +73,23 @@ def forget(conn, pid):
 
 # --- the camera ---------------------------------------------------------------------------------
 
-def backends():
-    """The ways to open a camera, best first. Windows: Media Foundation, then DirectShow (with some
-    cameras one of the two opens but gives only black frames)."""
-    if sys.platform == 'win32':
-        return [('MSMF', cv2.CAP_MSMF), ('DSHOW', cv2.CAP_DSHOW)]
-    return [('V4L2', cv2.CAP_V4L2), ('ANY', cv2.CAP_ANY)]
+WAYS = {   # name: (backend, the picture format asked for, or None: the camera's own)
+    'DSHOW-MJPG': (cv2.CAP_DSHOW, 'MJPG'),
+    'DSHOW': (cv2.CAP_DSHOW, None),
+    'MSMF': (cv2.CAP_MSMF, None),
+    'V4L2': (cv2.CAP_V4L2, None),
+    'ANY': (cv2.CAP_ANY, None),
+}
+
+
+def backends(only=None):
+    """The ways to open a camera, best first: [(name, backend, format)]. Windows: DirectShow asking for
+    MJPG 640x480 (DirectShow with the camera's own format gave black frames, Media Foundation stopped
+    with "can't grab frame. Error: -2147483638"), then the rest. only: just that one (--way, camtest.py)."""
+    names = ['DSHOW-MJPG', 'DSHOW', 'MSMF'] if sys.platform == 'win32' else ['V4L2', 'ANY']
+    if only:
+        names = [only.upper()]
+    return [(n, *WAYS[n]) for n in names]
 
 
 def lit(frame):
@@ -90,51 +97,70 @@ def lit(frame):
     return frame is not None and frame.size > 0 and int(frame.max()) > 16
 
 
-class Camera:
-    """The camera n, opened the first way that gives a picture (not black). If it stops giving frames
-    (Media Foundation does, at times), it is opened again: the same way, then the next ones."""
+def start(n, api, fourcc):
+    cap = cv2.VideoCapture(n, api)
+    if cap.isOpened() and fourcc:
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    return cap
 
-    def __init__(self, n, tries=40):
-        self.n, self.tries, self.cap, self.way = n, tries, None, 0
+
+class Camera:
+    """The camera n, opened the first way that gives a picture (not black) within WAIT seconds. If it stops
+    giving frames, it is opened again: the same way, then the next one. (A frame that does not come can
+    keep cap.read() 10" (Media Foundation): so a way is left at its first failed read.)"""
+    WAIT = 3.0
+
+    def __init__(self, n, way=None):
+        self.n, self.only, self.cap, self.way = n, way, None, 0
         if not self.open(0):
             sys.exit(f'Η κάμερα {n} δεν δίνει εικόνα. Μήπως: έχει κλειστό κάλυμμα (ή πλήκτρο κάμερας στο laptop); '
                      'την κρατά άλλο πρόγραμμα (OBS, Teams, Zoom, Κάμερα); είναι κλειστή στις Ρυθμίσεις > '
-                     'Απόρρητο > Κάμερα; ή είναι άλλη κάμερα (--camera 1);')
+                     'Απόρρητο > Κάμερα; ή είναι άλλη κάμερα (--camera 1); Δοκιμή όλων: python camtest.py')
 
     def open(self, first):
-        ways = backends()
+        ways = backends(self.only)
         for i in list(range(first, len(ways))) + list(range(0, first)):
-            name, api = ways[i]
+            name, api, fourcc = ways[i]
             print(f'Ανοίγω την κάμερα {self.n} ({name}) ...', flush=True)
-            cap = cv2.VideoCapture(self.n, api)
+            cap = start(self.n, api, fourcc)
             if not cap.isOpened():
+                print(f'  ({name}: δεν ανοίγει)', flush=True)
                 continue
-            for _ in range(self.tries):     # (the first frames of a camera are often black: ~2")
+            why, end = 'μόνο μαύρη εικόνα', time.monotonic() + self.WAIT
+            while time.monotonic() < end:   # (the first frames of a camera are often black)
                 ok, frame = cap.read()
-                if ok and lit(frame):
+                if not ok or frame is None:
+                    why = 'δεν δίνει καρέ'
+                    break
+                if lit(frame):
                     print(f'OK: κάμερα {self.n} με {name}.', flush=True)
                     self.cap, self.way = cap, i
                     return True
                 time.sleep(0.05)
             cap.release()
-            print(f'  ({name}: μόνο μαύρη εικόνα)', flush=True)
+            print(f'  ({name}: {why})', flush=True)
         return False
 
     def read(self):
-        """The next frame. A few misses are waited for (~2"); then the camera is opened again (twice at most:
-        the same way, then the next one)."""
+        """The next frame. Misses are waited for up to WAIT seconds; then the camera is opened again
+        (twice at most: the same way, then the next one)."""
         for again in range(3):
-            for _ in range(self.tries):
+            end = time.monotonic() + self.WAIT
+            while True:
                 ok, frame = self.cap.read()
                 if ok and frame is not None:
                     return frame
+                if time.monotonic() >= end:
+                    break
                 time.sleep(0.05)
             if again == 2:
                 break
             print('Η κάμερα σταμάτησε να δίνει εικόνα: την ανοίγω ξανά ...', flush=True)
             self.cap.release()
-            # (the first time the same way; then the next one: DirectShow after Media Foundation)
-            if not self.open(self.way if again == 0 else (self.way + 1) % len(backends())):
+            # (the first time the same way; then the next one)
+            if not self.open(self.way if again == 0 else (self.way + 1) % len(backends(self.only))):
                 break
         sys.exit('Η κάμερα σταμάτησε να δίνει εικόνα (την κρατά μήπως άλλο πρόγραμμα;)')
 
@@ -143,8 +169,8 @@ class Camera:
             self.cap.release()
 
 
-def open_camera(n, tries=40):
-    return Camera(n, tries)
+def open_camera(n, way=None):
+    return Camera(n, way)
 
 
 SHOWN = set()
@@ -174,7 +200,7 @@ def label(pid, name, details, dist):
 
 
 def watch(args):
-    eng, conn, cap, fnt = engine(), connect(args), open_camera(args.camera), face.font()
+    eng, conn, cap, fnt = engine(), connect(args), open_camera(args.camera, args.way), face.font()
     known = []           # [(face, text, colour)] of the last time Oracle was asked
     asked = 0.0
     print('Η κάμερα τρέχει: q ή Esc για έξοδο.')
@@ -205,7 +231,7 @@ def enroll(args):
     print('Το πρόσωπο είναι βιομετρικό δεδομένο (GDPR άρθρο 9): χρειάζεται ρητή συγκατάθεση του ατόμου.')
     if input(f'Συμφώνησε ο/η "{args.name}" (δήλωση προς: {args.consent_by}); [ν/ο] ').strip().lower() not in ('ν', 'n', 'y', 'ναι', 'nai', 'yes'):
         sys.exit('Χωρίς συγκατάθεση: τίποτα δεν γράφτηκε.')
-    eng, cap, fnt = engine(), open_camera(args.camera), face.font()
+    eng, cap, fnt = engine(), open_camera(args.camera, args.way), face.font()
     shots, note = [], ''
     try:
         while len(shots) < SHOTS:
@@ -265,6 +291,8 @@ def main(argv=None):
     p.add_argument('--dsn', default=os.environ.get('FR_DSN', DSN))
     p.add_argument('--user', default=os.environ.get('FR_USER', 'fr_cam'))
     p.add_argument('--camera', type=int, default=0, help='ποια κάμερα (0: η πρώτη)')
+    p.add_argument('--way', choices=sorted(WAYS), default=os.environ.get('FR_CAMERA_WAY'),
+                   help='πώς ανοίγει η κάμερα (χωρίς: δοκιμάζει με τη σειρά· ποιος δουλεύει: python camtest.py)')
     p.add_argument('--cam-name', default=os.environ.get('COMPUTERNAME') or 'webcam',
                    help='το όνομά της στο fr_seen')
     sub = p.add_subparsers(dest='cmd')
