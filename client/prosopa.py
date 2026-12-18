@@ -73,11 +73,51 @@ def forget(conn, pid):
 
 # --- the camera ---------------------------------------------------------------------------------
 
-def open_camera(n):
-    cap = cv2.VideoCapture(n, cv2.CAP_DSHOW) if sys.platform == 'win32' else cv2.VideoCapture(n)
-    if not cap.isOpened():
-        sys.exit(f'Δεν ανοίγει η κάμερα {n} (άλλη; --camera 1)')
-    return cap
+def backends():
+    """The ways to open a camera, best first. Windows: Media Foundation, then DirectShow (with some
+    cameras one of the two opens but gives only black frames)."""
+    if sys.platform == 'win32':
+        return [('MSMF', cv2.CAP_MSMF), ('DSHOW', cv2.CAP_DSHOW)]
+    return [('V4L2', cv2.CAP_V4L2), ('ANY', cv2.CAP_ANY)]
+
+
+def lit(frame):
+    """Not a black frame (a dark room still has something above 16)."""
+    return frame is not None and frame.size > 0 and int(frame.max()) > 16
+
+
+def open_camera(n, tries=40):
+    """The camera n, opened the first way that gives a picture (not black)."""
+    for name, api in backends():
+        print(f'Ανοίγω την κάμερα {n} ({name}) ...', flush=True)
+        cap = cv2.VideoCapture(n, api)
+        if not cap.isOpened():
+            continue
+        for _ in range(tries):          # (the first frames of a camera are often black: ~2")
+            ok, frame = cap.read()
+            if ok and lit(frame):
+                print(f'OK: κάμερα {n} με {name}.', flush=True)
+                return cap
+            time.sleep(0.05)
+        cap.release()
+        print(f'  ({name}: μόνο μαύρη εικόνα)', flush=True)
+    sys.exit(f'Η κάμερα {n} δεν δίνει εικόνα. Μήπως: έχει κλειστό κάλυμμα (ή πλήκτρο κάμερας στο laptop); '
+             'την κρατά άλλο πρόγραμμα (OBS, Teams, Zoom, Κάμερα); είναι κλειστή στις Ρυθμίσεις > Απόρρητο > Κάμερα; '
+             'ή είναι άλλη κάμερα (--camera 1);')
+
+
+SHOWN = set()
+
+
+def show(window, frame):
+    """cv2.imshow, and the first time the window in front of the others (not behind the cmd)."""
+    cv2.imshow(window, frame)
+    if window not in SHOWN:
+        SHOWN.add(window)
+        try:
+            cv2.setWindowProperty(window, cv2.WND_PROP_TOPMOST, 1)
+        except (cv2.error, AttributeError):
+            pass
 
 
 def engine():
@@ -112,7 +152,7 @@ def watch(args):
             else:        # (between: each face keeps the name of the box it was near)
                 known = [next(((f, t, c) for k, t, c in known if face.same_face(k, f)), (f, '', face.GREY))
                          for f in found]
-            cv2.imshow('prosopa', face.draw(frame, known, fnt))
+            show('prosopa', face.draw(frame, known, fnt))
             if cv2.waitKey(1) & 0xFF in (ord('q'), 27):
                 break
     finally:
@@ -137,7 +177,7 @@ def enroll(args):
             hint = f'SPACE: λήψη {len(shots) + 1}/{SHOTS} · Esc: άκυρο' + (f' · {note}' if note else '')
             colour = face.GREEN if len(found) == 1 else face.RED
             shown = face.draw(frame, [(f, '', colour) for f in found], fnt)
-            cv2.imshow('prosopa', face.banner(shown, hint, fnt))
+            show('prosopa', face.banner(shown, hint, fnt))
             key = cv2.waitKey(1) & 0xFF
             if key == 27:
                 sys.exit('Άκυρο: τίποτα δεν γράφτηκε.')
