@@ -104,3 +104,48 @@ def test_enroll_without_consent_writes_nothing(monkeypatch):
     monkeypatch.setattr(prosopa, 'open_camera', lambda n: pytest.fail('no camera without consent'))
     with pytest.raises(SystemExit, match='συγκατάθεση'):
         prosopa.main(['enroll', 'Νίκος', '--consent-by', 'γραμματεία (lab)'])
+
+
+class FakeCapture:
+    """A camera that opens, and gives black frames or a picture (by the way it was opened)."""
+    pictures = {}
+
+    def __init__(self, n, api):
+        self.api, self.released = api, False
+
+    def isOpened(self):
+        return self.api in self.pictures
+
+    def read(self):
+        return True, self.pictures[self.api]
+
+    def release(self):
+        self.released = True
+
+
+@pytest.fixture
+def fake_camera(monkeypatch):
+    monkeypatch.setattr(prosopa.cv2, 'VideoCapture', FakeCapture)
+    monkeypatch.setattr(prosopa, 'backends', lambda: [('A', 1), ('B', 2), ('C', 3)])
+    monkeypatch.setattr(prosopa.time, 'sleep', lambda s: None)
+    return FakeCapture.pictures
+
+
+def test_camera_black_one_way_picture_the_other(fake_camera):
+    fake_camera.clear()
+    fake_camera.update({1: np.zeros((480, 640, 3), np.uint8), 2: noise(5)})
+    cap = prosopa.open_camera(0)
+    assert cap.api == 2 and not cap.released
+
+
+def test_camera_only_black_says_why(fake_camera):
+    fake_camera.clear()
+    fake_camera.update({1: np.zeros((480, 640, 3), np.uint8), 2: np.full((480, 640, 3), 10, np.uint8)})
+    with pytest.raises(SystemExit, match='δεν δίνει εικόνα'):
+        prosopa.open_camera(0)
+
+
+def test_dark_room_is_not_black():
+    dark = np.full((480, 640, 3), 5, np.uint8)
+    dark[200:260, 300:340] = 40
+    assert prosopa.lit(dark) and not prosopa.lit(np.zeros((4, 4, 3), np.uint8)) and not prosopa.lit(None)
