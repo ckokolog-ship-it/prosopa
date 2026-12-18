@@ -107,16 +107,22 @@ def test_enroll_without_consent_writes_nothing(monkeypatch):
 
 
 class FakeCapture:
-    """A camera that opens, and gives black frames or a picture (by the way it was opened)."""
-    pictures = {}
+    """A camera that opens, and gives black frames or a picture (by the way it was opened);
+    stalls: how many reads fail, after the first picture, for each way (as MSMF does at times)."""
+    pictures, stalls, opened = {}, {}, []
 
     def __init__(self, n, api):
-        self.api, self.released = api, False
+        self.api, self.released, self.reads = api, False, 0
+        self.opened.append(api)
 
     def isOpened(self):
         return self.api in self.pictures
 
     def read(self):
+        self.reads += 1
+        if self.reads > 1 and self.stalls.get(self.api, 0) > 0:
+            self.stalls[self.api] -= 1
+            return False, None
         return True, self.pictures[self.api]
 
     def release(self):
@@ -128,14 +134,17 @@ def fake_camera(monkeypatch):
     monkeypatch.setattr(prosopa.cv2, 'VideoCapture', FakeCapture)
     monkeypatch.setattr(prosopa, 'backends', lambda: [('A', 1), ('B', 2), ('C', 3)])
     monkeypatch.setattr(prosopa.time, 'sleep', lambda s: None)
+    FakeCapture.pictures.clear()
+    FakeCapture.stalls.clear()
+    FakeCapture.opened.clear()
     return FakeCapture.pictures
 
 
 def test_camera_black_one_way_picture_the_other(fake_camera):
     fake_camera.clear()
     fake_camera.update({1: np.zeros((480, 640, 3), np.uint8), 2: noise(5)})
-    cap = prosopa.open_camera(0)
-    assert cap.api == 2 and not cap.released
+    cam = prosopa.open_camera(0)
+    assert cam.cap.api == 2 and not cam.cap.released
 
 
 def test_camera_only_black_says_why(fake_camera):
@@ -149,3 +158,27 @@ def test_dark_room_is_not_black():
     dark = np.full((480, 640, 3), 5, np.uint8)
     dark[200:260, 300:340] = 40
     assert prosopa.lit(dark) and not prosopa.lit(np.zeros((4, 4, 3), np.uint8)) and not prosopa.lit(None)
+
+
+def test_camera_a_few_misses_are_waited_for(fake_camera):
+    fake_camera.update({1: noise(6)})
+    FakeCapture.stalls[1] = 10              # (10 misses: less than the ~2" waited)
+    cam = prosopa.open_camera(0)
+    assert cam.read() is not None and FakeCapture.opened == [1]
+
+
+def test_camera_that_stops_is_opened_again(fake_camera):
+    fake_camera.update({1: noise(7), 2: noise(8)})
+    FakeCapture.stalls[1] = 10 ** 6         # (the first way stops for good after its first frame)
+    cam = prosopa.open_camera(0)
+    assert cam.read() is not None
+    assert FakeCapture.opened == [1, 1, 2] and cam.cap.api == 2
+
+
+def test_camera_that_stops_for_good_says_so(fake_camera):
+    fake_camera.update({1: noise(9)})
+    FakeCapture.stalls[1] = 10 ** 6
+    cam = prosopa.open_camera(0)
+    FakeCapture.stalls[1] = 10 ** 6
+    with pytest.raises(SystemExit, match='σταμάτησε'):
+        cam.read()

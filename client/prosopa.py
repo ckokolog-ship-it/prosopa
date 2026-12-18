@@ -16,11 +16,15 @@ import os
 import sys
 import time
 
-import cv2
-import oracledb
+# (Windows, Media Foundation: without its "hardware transforms" a camera opens faster, and does not
+#  stop after some seconds with "can't grab frame. Error: -2147483638")
+os.environ.setdefault('OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS', '0')
 
-import face
-import models
+import cv2        # noqa: E402
+import oracledb   # noqa: E402
+
+import face       # noqa: E402
+import models     # noqa: E402
 
 DSN = ('(DESCRIPTION=(FAILOVER=on)(LOAD_BALANCE=off)(CONNECT_TIMEOUT=5)(RETRY_COUNT=2)'
        '(ADDRESS_LIST='
@@ -86,24 +90,61 @@ def lit(frame):
     return frame is not None and frame.size > 0 and int(frame.max()) > 16
 
 
+class Camera:
+    """The camera n, opened the first way that gives a picture (not black). If it stops giving frames
+    (Media Foundation does, at times), it is opened again: the same way, then the next ones."""
+
+    def __init__(self, n, tries=40):
+        self.n, self.tries, self.cap, self.way = n, tries, None, 0
+        if not self.open(0):
+            sys.exit(f'Η κάμερα {n} δεν δίνει εικόνα. Μήπως: έχει κλειστό κάλυμμα (ή πλήκτρο κάμερας στο laptop); '
+                     'την κρατά άλλο πρόγραμμα (OBS, Teams, Zoom, Κάμερα); είναι κλειστή στις Ρυθμίσεις > '
+                     'Απόρρητο > Κάμερα; ή είναι άλλη κάμερα (--camera 1);')
+
+    def open(self, first):
+        ways = backends()
+        for i in list(range(first, len(ways))) + list(range(0, first)):
+            name, api = ways[i]
+            print(f'Ανοίγω την κάμερα {self.n} ({name}) ...', flush=True)
+            cap = cv2.VideoCapture(self.n, api)
+            if not cap.isOpened():
+                continue
+            for _ in range(self.tries):     # (the first frames of a camera are often black: ~2")
+                ok, frame = cap.read()
+                if ok and lit(frame):
+                    print(f'OK: κάμερα {self.n} με {name}.', flush=True)
+                    self.cap, self.way = cap, i
+                    return True
+                time.sleep(0.05)
+            cap.release()
+            print(f'  ({name}: μόνο μαύρη εικόνα)', flush=True)
+        return False
+
+    def read(self):
+        """The next frame. A few misses are waited for (~2"); then the camera is opened again (twice at most:
+        the same way, then the next one)."""
+        for again in range(3):
+            for _ in range(self.tries):
+                ok, frame = self.cap.read()
+                if ok and frame is not None:
+                    return frame
+                time.sleep(0.05)
+            if again == 2:
+                break
+            print('Η κάμερα σταμάτησε να δίνει εικόνα: την ανοίγω ξανά ...', flush=True)
+            self.cap.release()
+            # (the first time the same way; then the next one: DirectShow after Media Foundation)
+            if not self.open(self.way if again == 0 else (self.way + 1) % len(backends())):
+                break
+        sys.exit('Η κάμερα σταμάτησε να δίνει εικόνα (την κρατά μήπως άλλο πρόγραμμα;)')
+
+    def release(self):
+        if self.cap is not None:
+            self.cap.release()
+
+
 def open_camera(n, tries=40):
-    """The camera n, opened the first way that gives a picture (not black)."""
-    for name, api in backends():
-        print(f'Ανοίγω την κάμερα {n} ({name}) ...', flush=True)
-        cap = cv2.VideoCapture(n, api)
-        if not cap.isOpened():
-            continue
-        for _ in range(tries):          # (the first frames of a camera are often black: ~2")
-            ok, frame = cap.read()
-            if ok and lit(frame):
-                print(f'OK: κάμερα {n} με {name}.', flush=True)
-                return cap
-            time.sleep(0.05)
-        cap.release()
-        print(f'  ({name}: μόνο μαύρη εικόνα)', flush=True)
-    sys.exit(f'Η κάμερα {n} δεν δίνει εικόνα. Μήπως: έχει κλειστό κάλυμμα (ή πλήκτρο κάμερας στο laptop); '
-             'την κρατά άλλο πρόγραμμα (OBS, Teams, Zoom, Κάμερα); είναι κλειστή στις Ρυθμίσεις > Απόρρητο > Κάμερα; '
-             'ή είναι άλλη κάμερα (--camera 1);')
+    return Camera(n, tries)
 
 
 SHOWN = set()
@@ -139,9 +180,7 @@ def watch(args):
     print('Η κάμερα τρέχει: q ή Esc για έξοδο.')
     try:
         while True:
-            ok, frame = cap.read()
-            if not ok:
-                sys.exit('Η κάμερα σταμάτησε να δίνει εικόνα')
+            frame = cap.read()
             found = eng.faces(frame)
             if time.monotonic() - asked >= ASK_EVERY:
                 asked = time.monotonic()
@@ -170,9 +209,7 @@ def enroll(args):
     shots, note = [], ''
     try:
         while len(shots) < SHOTS:
-            ok, frame = cap.read()
-            if not ok:
-                sys.exit('Η κάμερα σταμάτησε να δίνει εικόνα')
+            frame = cap.read()
             found = eng.faces(frame)
             hint = f'SPACE: λήψη {len(shots) + 1}/{SHOTS} · Esc: άκυρο' + (f' · {note}' if note else '')
             colour = face.GREEN if len(found) == 1 else face.RED
