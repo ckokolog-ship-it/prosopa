@@ -1,6 +1,8 @@
--- CREATE_USER.sql -- the two users of prosopa, once, as the admin of the PDB (FRPDB: bank dg/pdb.sh) or SYSTEM:
+-- CREATE_USER.sql -- the two users of prosopa, once, as SYSTEM (or SYS) in the PDB (FRPDB: bank dg/pdb.sh).
+-- (Not as its admin fradmin: it has only PDB_DBA, which sees no DBA_ views and creates no users.)
 --
---   sqlplus fradmin@//localhost/fr_rw @CREATE_USER.sql
+--   sqlplus system@//localhost/fr_rw @CREATE_USER.sql
+--   or, on db1:  sqlplus / as sysdba   then   alter session set container = FRPDB;   @CREATE_USER.sql
 --
 --   FR       the owner: the tables and the package FR_API
 --   FR_CAM   the camera PC: only CREATE SESSION and EXECUTE on FR.FR_API (never a table)
