@@ -40,9 +40,14 @@ sudo bash ~/pdb.sh FRPDB fr            # PDB FRPDB, services fr_rw / fr_ro, admi
 
 ```bash
 export NLS_LANG=GREEK_GREECE.AL32UTF8
-sqlplus fradmin@//localhost/fr_rw @CREATE_USER.sql   # ζητά τους κωδικούς του FR και του FR_CAM (δεν φαίνονται)
+sqlplus system@//localhost/fr_rw @CREATE_USER.sql    # ζητά τους κωδικούς του FR και του FR_CAM (δεν φαίνονται)
 sqlplus fr@//localhost/fr_rw @INSTALL.sql            # τελειώνει με: == FR INSTALL OK
 ```
+
+Το `CREATE_USER` θέλει `system` ή `sys`: ο `fradmin` του `pdb.sh` έχει μόνο `PDB_DBA` και δεν φτιάχνει χρήστες
+(`ORA-00942 ... DBA_TABLESPACES`). Χωρίς τον κωδικό του system, στον db1: `sqlplus / as sysdba`, μετά
+`alter session set container = FRPDB;` και `@CREATE_USER.sql`. Από άλλο μηχάνημα (π.χ. forms1) αντί για
+`localhost`: `//192.168.178.221:1521/fr_rw`.
 
 **2. Ο υπολογιστής με την κάμερα (Windows).** Χρειάζεται Python 3 από το python.org. Αντιγράψτε τον φάκελο `client\` και μετά:
 
